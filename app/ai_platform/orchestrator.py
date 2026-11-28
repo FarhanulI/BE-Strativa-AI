@@ -41,6 +41,7 @@ from datetime import datetime
 from typing import Literal, NoReturn
 from uuid import UUID
 
+import structlog
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -505,6 +506,7 @@ class AiOrchestrator:
                 handle,
                 reservation,
                 reserve_micro_usd,
+                request_id,
             )
         except BaseException:
             # T-023 (D-B): the call was reserved but not settled. Abandon it at its estimate
@@ -524,6 +526,7 @@ class AiOrchestrator:
         handle: AttemptHandle,
         reservation: ReservationResult,
         reserve_micro_usd: int,
+        request_id: UUID,
     ) -> AttemptResult:
         """The provider call and the settlement of one reserved attempt (no transaction open
         during the call)."""
@@ -567,6 +570,12 @@ class AiOrchestrator:
                 response.output_units
                 if response.output_units is not None
                 else self._estimator.estimate_text(response.raw_text)
+            )
+            _log_estimated_usage(
+                request_id,
+                reservation.usage_record_id,
+                input_estimated=response.input_units is None,
+                output_estimated=response.output_units is None,
             )
             kind = failure_kind_for_finish_reason(response.finish_reason)
             if kind is None:
@@ -781,6 +790,33 @@ class _RoutingDecided:
 
     def __init__(self) -> None:
         self.routing_version: str | None = None
+
+
+def _log_estimated_usage(
+    request_id: UUID,
+    usage_record_id: UUID,
+    *,
+    input_estimated: bool,
+    output_estimated: bool,
+) -> None:
+    """Mark an attempt whose units were estimated (spec 12.1, CP-6, INV-18).
+
+    Ids and fixed codes only. Writes nothing when every unit was reported.
+    """
+    if not (input_estimated or output_estimated):
+        return
+    estimated = (
+        "both"
+        if input_estimated and output_estimated
+        else ("input" if input_estimated else "output")
+    )
+    structlog.get_logger("app.ai_platform.orchestrator").info(
+        "ai_platform.usage_estimated",
+        usage_source="estimated",
+        estimated_units=estimated,
+        request_id=str(request_id),
+        usage_record_id=str(usage_record_id),
+    )
 
 
 def _required(value: str | None) -> str:

@@ -1,7 +1,7 @@
 # T-028: Log `usage_source="estimated"` in the orchestrator settlement path (CP-6)
 
 - **Module and phase:** ai_platform, Phase 2 (follow-up to T-027; not part of T-008-C)
-- **State:** In Progress (checkpoint 1 done 2026-11-28; made Ready by the owner 2026-11-28; plan approved as written; created 2026-11-28 after the owner approved CP-6)
+- **State:** Implemented (awaiting owner result review; checkpoints 1 to 3 done; checkpoint 1 done 2026-11-28; made Ready by the owner 2026-11-28; plan approved as written; created 2026-11-28 after the owner approved CP-6)
 - **Requirement IDs:**
   - Invariants: INV-14 (cost never undercounts; estimated units still settle and round up), INV-18 (no content in logs: ids and fixed codes only).
   - Acceptance criteria: AC-29 (a successful call's usage row carries units and the formula cost; the reported-units path must stay unchanged).
@@ -58,6 +58,18 @@ When a successful provider response reports no input or output units, the orches
 - **Checks run (local, 2026-11-28):** `ruff format`, `ruff check` and `mypy` on the new file: clean. `pytest --collect-only -m db`: 7 tests collected. The 7 tests have **not been executed**: they need `/run-db-suite all`, which the owner runs. Expected before the code: the three missing-unit tests and the INV-18 and distinguishable tests fail (no record emitted); the reported-usage and failed-call tests already pass.
 - **Remaining:** the owner confirms D-A and runs `/run-db-suite all` to see the red state; then the code (a few lines in `orchestrator.py`), the run again for green, traceability notes, the evidence record and `spec-auditor`.
 
+
+### Checkpoint 2 record (2026-11-28, code)
+- **D-A accepted by the owner** as proposed (event `ai_platform.usage_estimated`; fields `usage_source`, `estimated_units`, `request_id`, `usage_record_id`; no attempt number).
+- **Code:** only `app/ai_platform/orchestrator.py` (+36 lines): `import structlog`, helper `_log_estimated_usage` (fresh bound logger, no record when all units reported), one call after the units are chosen in `_call_and_settle`, and a `request_id` parameter passed from `_attempt`. No settlement, cost or failure-path change.
+- **Checks (local):** `ruff format` and `ruff check` clean. Single-file `mypy` hit a package-path error unrelated to the change; the DB-free gate `scripts/check.py` gave 1871 passed, 316 deselected, 4 errors (all `tests/redis_integration`, Redis not running). The 7 T-028 DB tests: **NOT RUN**, need `/run-db-suite all` by the owner.
+- **Remaining:** owner runs `/run-db-suite all` (expect green: 309 plus 7), traceability notes, evidence record, `spec-auditor`.
+
+### Checkpoint 3 record (2026-11-28, verification)
+- **Owner `/run-db-suite all`** (first attempt exit 3, Docker not running; second run, Redis not running): 313 passed, 0 failed, 3 errors (`tests/db/test_outbox_relay_redis.py`, Redis not reachable, unrelated). **Final run with Redis up: 316 passed, 0 failed, 0 errors, `cleanup done`.** The 7 T-028 tests passed.
+- **DB-free gate** re-run: exit 1, 1871 passed, 4 errors (Redis integration only). `mypy` clean (40 files). `ruff` clean.
+- **Evidence record:** [2026-11-28-T-028-usage-source-estimated-log.md](../reports/2026-11-28-T-028-usage-source-estimated-log.md). Traceability notes for INV-14, INV-18 and AC-29 added; nothing set to `Verified`.
+- **`spec-auditor`:** no FAIL; PARTIAL items were missing raw evidence, now recorded. Redis-dependent tests could not run, so the gate exit stays 1 until Redis is up.
 
 ## Decision for the owner (raised at checkpoint 1)
 - **D-A. Record shape.** The task says "ids and fixed codes" but not the field names. Proposed and pinned by the tests: event `ai_platform.usage_estimated`; fields `usage_source`, `estimated_units`, `request_id`, `usage_record_id`. Default proposed: this shape. Attempt number is left out (the usage record id identifies the attempt).

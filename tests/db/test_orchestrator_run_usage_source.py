@@ -1,12 +1,12 @@
-"""T-028 checkpoint 1: the ``usage_source="estimated"`` log record (database, local Postgres).
+"""T-028: the ``usage_source="estimated"`` log record (database, local Postgres).
 
 Covers spec 12.1 (revision 13, CP-6): a unit the provider did not report is estimated by the
 orchestrator with ``UnitEstimator`` and marked in the structured log; provider-reported usage stays
 distinguishable; a failed call without usage settles at 0 and writes no such record. Also INV-14
 (estimated units still settle and round up) and INV-18 (ids and fixed codes only, never content).
 
-Written before the code: against the current orchestrator the estimated-record tests fail, because
-nothing emits the record. Synthetic text only.
+Written before the code (the estimated-record tests failed while nothing emitted the record).
+Synthetic text only.
 
 The record shape pinned here is the one proposed in T-028: event ``ai_platform.usage_estimated``
 with exactly ``usage_source``, ``estimated_units`` (``input``, ``output`` or ``both``),
