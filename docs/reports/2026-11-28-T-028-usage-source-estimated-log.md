@@ -20,6 +20,7 @@ Template: [_template-evidence.md](_template-evidence.md). Rules: [sdd.md](../sdd
 | 2 | `python scripts/check.py` (re-run after the audit, exit code captured) | 1 (caused only by the 4 Redis errors) | 1871 | 0 | 316 deselected | 4 (`tests/redis_integration`, Redis not running) |
 | 3 | `bash scripts/run_db_suite.sh all` (final run, Redis container `redis-dev` started by the owner's request; printed `cleanup done`) | not captured (output piped through `tail`; the run ended `316 passed` with no failure or error) | 316 | 0 | 1875 deselected | 0 |
 | 3a | `bash scripts/run_db_suite.sh all` (earlier run, Redis not running) | 1 | 313 | 0 | 1875 deselected | 3 (`tests/db/test_outbox_relay_redis.py`, Redis not reachable) |
+| 6 | `python scripts/check.py` (verification run, Redis up, exit code captured) | 0 | 1875 | 0 | 316 deselected | 0 |
 | 4 | `mypy` (configured invocation, as in `scripts/check.py`; re-run after the audit) | 0 | n/a | n/a | n/a | `Success: no issues found in 40 source files` |
 | 5 | `mypy app/ai_platform/orchestrator.py` (single file, first attempt) | 2 | n/a | n/a | n/a | package-path error from the invocation form; superseded by row 4 |
 

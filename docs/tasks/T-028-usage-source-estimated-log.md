@@ -71,6 +71,12 @@ When a successful provider response reports no input or output units, the orches
 - **Evidence record:** [2026-11-28-T-028-usage-source-estimated-log.md](../reports/2026-11-28-T-028-usage-source-estimated-log.md). Traceability notes for INV-14, INV-18 and AC-29 added; nothing set to `Verified`.
 - **`spec-auditor`:** no FAIL; PARTIAL items were missing raw evidence, now recorded. Redis-dependent tests could not run, so the gate exit stays 1 until Redis is up.
 
+### Verification record (sdd-verify, 2026-11-28)
+- **DB-free gate** with Redis up, exit code captured: exit 0, 1875 passed, 0 errors.
+- **Database suite** (owner run): 316 passed, 0 failed, 0 errors, local Postgres and local Redis; exit code not captured.
+- **Statuses:** the T-028 flag is covered by 7 passing tests. INV-14 and INV-18 stay `Implemented` (their rows are `partial`; this task covers only the estimated log record). AC-29 stays `Verified` (T-011) with the T-028 regression run added as evidence.
+- **Task stays `Implemented`:** rule 6 needs every required requirement `Verified`, and INV-14 and INV-18 are not. Also missing: the owner's result review, and the DB suite exit code (re-run `/run-db-suite all` and read the exit code if needed).
+
 ## Decision for the owner (raised at checkpoint 1)
 - **D-A. Record shape.** The task says "ids and fixed codes" but not the field names. Proposed and pinned by the tests: event `ai_platform.usage_estimated`; fields `usage_source`, `estimated_units`, `request_id`, `usage_record_id`. Default proposed: this shape. Attempt number is left out (the usage record id identifies the attempt).
 
