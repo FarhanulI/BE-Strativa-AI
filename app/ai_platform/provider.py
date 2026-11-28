@@ -2,7 +2,8 @@
 
 INTERNAL module, not exported from the package root. It defines the only shapes that cross
 between the orchestrator and a provider implementation: a request, a response, one failure
-exception and the ``ProviderClient`` protocol. Nothing here names a provider or a model as a
+exception and the ``ProviderClient`` protocol, plus the embedding request, response and
+``EmbeddingProviderClient`` protocol (T-027, D-A (a)). Nothing here names a provider or a model as a
 type, reads the environment or the clock, or touches the network.
 
 There is deliberately no field for tools, functions, a tool choice or a model override
@@ -99,6 +100,34 @@ class ProviderClient(Protocol):
     async def generate(
         self, request: ProviderGenerationRequest, *, api_key: SecretStr | None
     ) -> ProviderGenerationResponse: ...
+
+
+class ProviderEmbeddingRequest(BaseModel):
+    """One embedding call (spec 5.3, D-21). No dimensions field: the native size is used."""
+
+    model_config = _STRICT
+
+    provider: str = Field(min_length=1)
+    model: str = Field(min_length=1)
+    texts: tuple[str, ...] = Field(min_length=1)
+    timeout_seconds: float = Field(gt=0)
+
+
+class ProviderEmbeddingResponse(BaseModel):
+    """Vectors in request order, exactly as decoded (spec 5.3). ``None`` units: not reported."""
+
+    model_config = _STRICT
+
+    vectors: tuple[tuple[float, ...], ...]
+    input_units: int | None = Field(default=None, ge=0)
+
+
+class EmbeddingProviderClient(Protocol):
+    """Embedding boundary. The key is passed per call; there is no fallback model (INV-12)."""
+
+    async def embed(
+        self, request: ProviderEmbeddingRequest, *, api_key: SecretStr | None
+    ) -> ProviderEmbeddingResponse: ...
 
 
 def failure_kind_for_finish_reason(finish_reason: str) -> ProviderFailureKind | None:
