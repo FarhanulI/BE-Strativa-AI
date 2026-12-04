@@ -35,14 +35,18 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
+import json
 from collections.abc import Awaitable
-from dataclasses import dataclass
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Literal, NoReturn
 from uuid import UUID
 
 import structlog
 from pydantic import BaseModel
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.ai_platform import budget_repository as budget_repo
@@ -57,14 +61,25 @@ from app.ai_platform.catalog import CatalogModel, ModelCatalog
 from app.ai_platform.circuit_breaker import AttemptHandle, CircuitBreakerRegistry
 from app.ai_platform.config import AiPlatformConfig
 from app.ai_platform.context import AiCallContext
-from app.ai_platform.enums import AiModality, LatencyClass, TaskScope
+from app.ai_platform.enums import AiModality, AiTaskName, LatencyClass, TaskScope
 from app.ai_platform.errors import (
     AiBudgetExceeded,
+    AiContentRefused,
     AiErrorCode,
+    AiInputTooLarge,
     AiModalityNotSupported,
+    AiNoRoute,
+    AiOutputInvalid,
+    AiProviderNotConfigured,
     AiProviderUnavailable,
 )
 from app.ai_platform.estimator import UnitEstimator
+from app.ai_platform.events import (
+    AI_REQUEST_AGGREGATE,
+    AiRequestCompleted,
+    AiRequestFailed,
+    AiRequestQueued,
+)
 from app.ai_platform.failure_policy import (
     ProviderFailureKind,
     classify,
@@ -83,8 +98,9 @@ from app.ai_platform.provider import (
     ProviderGenerationResponse,
     failure_kind_for_finish_reason,
 )
+from app.ai_platform.request_repository import LeaseFence, LeaseLostError
 from app.ai_platform.requests import AiTaskRequest, TextPart
-from app.ai_platform.results import AiTaskResult
+from app.ai_platform.results import AiRequestStatus, AiTaskResult
 from app.ai_platform.router import (
     RoutedModel,
     RoutingFailure,
@@ -103,7 +119,8 @@ from app.ai_platform.validation import (
     response_schema_for,
     validate_output,
 )
-from app.core import Clock, ValidationFailed
+from app.core import Clock, Conflict, ValidationFailed
+from app.events_outbox import publish
 
 # D-7: the fixed detail for a user-path `run` of a task that is not interactive.
 ASYNC_ONLY_DETAIL = "This AI task must be submitted asynchronously"
@@ -112,6 +129,24 @@ SCOPE_NOT_ALLOWED_DETAIL = "This AI task is not available for this call scope"
 # Recorded on ``ai_requests.routing_version``: the version of the rules of spec 10.2 that the
 # Router implements. The spec fixes no value; change it when the rules change.
 ROUTING_VERSION = "router-10.2-r1"
+
+# The lease of the async execution running in this task (spec 8.1, E-1). Set only by
+# ``execute_request``; ``run`` leaves it unset. Reservations, settlements and the completion read
+# it, so the shared attempt logic runs fenced without every signature carrying it. Each asyncio
+# task works on a copy of the context, so concurrent executions never see each other's fence.
+_EXECUTION_FENCE: ContextVar[LeaseFence | None] = ContextVar("ai_execution_fence", default=None)
+
+# Errors that ``_run_routed`` raises only after it ended the request itself (a refusal or a terminal
+# failure); ``execute_request`` returns normally on them (spec 8.1, no queue retry).
+_ENDED_BY_RUN = (
+    AiBudgetExceeded,
+    AiContentRefused,
+    AiInputTooLarge,
+    AiNoRoute,
+    AiOutputInvalid,
+    AiProviderNotConfigured,
+    AiProviderUnavailable,
+)
 
 _FAILURE_CODES: dict[RoutingFailure, AiErrorCode] = {
     RoutingFailure.PROVIDER_NOT_CONFIGURED: AiErrorCode.PROVIDER_NOT_CONFIGURED,
@@ -225,6 +260,7 @@ class AiOrchestrator:
         request_id: UUID,
         started_at: datetime,
         decided: _RoutingDecided,
+        attempt_offset: int = 0,
     ) -> AiTaskResult:
         """Route, attempt, validate and finish a request whose row already exists."""
         parts_text = [part.text for part in request.parts if isinstance(part, TextPart)]
@@ -259,7 +295,7 @@ class AiOrchestrator:
                     candidate,
                     messages,
                     started_at,
-                    attempt_no=len(attempts) + 1,
+                    attempt_no=attempt_offset + len(attempts) + 1,
                     call_kind="generation",
                     reserve_micro_usd=candidate.estimated_cost_micro_usd,  # D-24
                 )
@@ -282,7 +318,7 @@ class AiOrchestrator:
                         marker,
                         final,
                         started_at,
-                        attempt_no=len(attempts) + 1,
+                        attempt_no=attempt_offset + len(attempts) + 1,
                     )
                     if repair is None:
                         break  # skipped: the candidate counts as failed (invalid output)
@@ -493,6 +529,7 @@ class AiOrchestrator:
                 route_rank=candidate.route_rank,
                 candidate_snapshot=routing.snapshot,
             ),
+            **_fence_kwargs(),
         )
 
         try:
@@ -508,6 +545,10 @@ class AiOrchestrator:
                 reserve_micro_usd,
                 request_id,
             )
+        except LeaseLostError:
+            # Spec 8.1: a fenced worker does not settle or abandon its own record. The reaper
+            # abandons it and charges its estimate (8.2, INV-14).
+            raise
         except BaseException:
             # T-023 (D-B): the call was reserved but not settled. Abandon it at its estimate
             # (INV-14) so no reservation is left behind, then re-raise unchanged. A record that
@@ -613,6 +654,7 @@ class AiOrchestrator:
                 latency_ms=latency_ms,
             ),
             reservation.limit_micro_usd,
+            **_fence_kwargs(),
         )
         return AttemptResult(
             usage_record_id=reservation.usage_record_id,
@@ -670,6 +712,150 @@ class AiOrchestrator:
     # ----------------------------------------------------------------------------------------
     # Row lifecycle and routing input (each database step is its own short transaction)
     # ----------------------------------------------------------------------------------------
+
+    async def submit(
+        self, ctx: AiCallContext, request: AiTaskRequest, *, idempotency_key: UUID
+    ) -> AiRequestStatus:
+        """Persist an async request and ``ai.request_queued`` in one transaction (spec 5.2, AC-39).
+
+        A replay of the same key and fingerprint returns the stored request without a pre-check; a
+        different fingerprint (the label is part of it) raises ``Conflict``. Before persisting, an
+        advisory pre-check (D-14, AC-40) refuses only when the budget step removes the last
+        candidate; any other Router outcome surfaces at execution.
+        """
+        validated = self.validate_run(ctx, request)
+        if ctx.workspace_id is None:  # system-scope submit is not part of T-029
+            raise ValueError("submit needs a workspace-scope context")
+        fingerprint = _fingerprint(request)
+        existing = await self._stored_request(ctx.workspace_id, idempotency_key, fingerprint)
+        if existing is not None:
+            return existing
+
+        parts_text = [part.text for part in request.parts if isinstance(part, TextPart)]
+        messages, _ = build_generation_messages(request.instructions, request.context, parts_text)
+        routing = route(
+            await self._routing_input(
+                ctx, request, validated, self._estimator.estimate_messages(messages)
+            )
+        )
+        if routing.failure is RoutingFailure.BUDGET_EXCEEDED:
+            raise routing_error_class(RoutingFailure.BUDGET_EXCEEDED)()
+
+        now = self._clock.now()
+        schema_name = _required(validated.task.output_schema_name)
+        try:
+            async with self._sessions() as session, session.begin():
+                request_id = await request_repo.insert_async_request(
+                    session,
+                    workspace_id=ctx.workspace_id,
+                    requested_by_user_id=ctx.user_id,
+                    actor_type=ctx.actor_type,
+                    task=validated.task.name.value,
+                    output_schema_name=schema_name,
+                    output_schema_version=validated.output_schema_version,
+                    instructions_version=request.instructions_version,
+                    idempotency_key=idempotency_key,
+                    fingerprint=fingerprint,
+                    input_payload=request.model_dump(mode="json"),
+                    correlation_request_id=ctx.request_id,
+                    now=now,
+                )
+                await publish(
+                    session,
+                    AiRequestQueued(
+                        aggregate_type=AI_REQUEST_AGGREGATE,
+                        aggregate_id=request_id,
+                        workspace_id=ctx.workspace_id,
+                        occurred_at=now,
+                        task=validated.task.name.value,
+                        output_schema_name=schema_name,
+                        output_schema_version=validated.output_schema_version,
+                    ),
+                )
+        except IntegrityError:
+            # A concurrent submit stored the same key first: treat this call as its replay.
+            raced = await self._stored_request(ctx.workspace_id, idempotency_key, fingerprint)
+            if raced is None:
+                raise
+            return raced
+        return AiRequestStatus(
+            request_id=request_id,
+            task=validated.task.name,
+            status="queued",
+            error_code=None,
+            usage=AiUsageSummary(input_units=0, output_units=0, cost_micro_usd=0, call_count=0),
+        )
+
+    async def execute_request(self, request_id: UUID, *, worker_id: str) -> None:
+        """Run one queued async request to a terminal state (spec 8.1, INV-16, INV-28).
+
+        Claims the request with one conditional UPDATE and keeps the claimed epoch as its fence for
+        the whole execution. Zero rows (a terminal request, a live lease, an unknown id) returns
+        without effect. Provider and schema failures, a refusal and missing credentials end the
+        request ``failed`` and return normally, so the queue never retries them. A worker that is
+        fenced out returns without a further state change. Only an unexpected fault ends the
+        request ``execution_abandoned`` and is re-raised.
+        """
+        now = self._clock.now()
+        async with self._sessions() as session, session.begin():
+            epoch = await request_repo.claim_async_request(
+                session,
+                request_id,
+                worker_id=worker_id,
+                now=now,
+                lease_seconds=self._config.lease_seconds,
+            )
+            if epoch is None:
+                return
+            stored = await request_repo.load_async_execution(session, request_id)
+            attempt_offset = await request_repo.last_attempt_no(session, request_id)
+
+        fence = LeaseFence(request_id=request_id, worker_id=worker_id, epoch=epoch)
+        marker = _EXECUTION_FENCE.set(fence)
+        decided = _RoutingDecided()
+        try:
+            ctx = AiCallContext.for_worker(
+                workspace_id=stored.workspace_id, request_id=stored.correlation_request_id
+            )
+            request = AiTaskRequest.model_validate(stored.input_payload)
+            validated = replace(
+                self.validate_run(ctx, request),
+                output_schema_version=stored.output_schema_version,
+            )
+            await self._run_routed(
+                ctx, request, validated, request_id, now, decided, attempt_offset=attempt_offset
+            )
+        except LeaseLostError:
+            return
+        except _ENDED_BY_RUN:
+            return
+        except BaseException:
+            await self._fail_open_request(request_id, decided.routing_version)
+            raise
+        finally:
+            _EXECUTION_FENCE.reset(marker)
+
+    async def _stored_request(
+        self, workspace_id: UUID, idempotency_key: UUID, fingerprint: str
+    ) -> AiRequestStatus | None:
+        async with self._sessions() as session, session.begin():
+            stored = await request_repo.find_async_request(session, workspace_id, idempotency_key)
+        if stored is None:
+            return None
+        if stored.fingerprint != fingerprint:
+            raise Conflict("The idempotency key was already used for a different request")
+        return AiRequestStatus(
+            request_id=stored.id,
+            task=AiTaskName(stored.task),
+            status=stored.status,
+            error_code=stored.error_code,
+            usage=AiUsageSummary(
+                input_units=stored.input_units,
+                output_units=stored.output_units,
+                cost_micro_usd=stored.cost_micro_usd,
+                call_count=stored.call_count,
+            ),
+        )
 
     async def _create_row(
         self, ctx: AiCallContext, request: AiTaskRequest, validated: ValidatedRun
@@ -749,6 +935,12 @@ class AiOrchestrator:
     async def _end_failed(
         self, request_id: UUID, error_code: AiErrorCode, routing_version: str | None
     ) -> None:
+        fence = _EXECUTION_FENCE.get()
+        if fence is not None:
+            await self._complete_fenced(
+                fence, "failed", error_code, None, routing_version=routing_version
+            )
+            return
         async with self._sessions() as session, session.begin():
             await request_repo.complete_request(
                 session,
@@ -766,7 +958,16 @@ class AiOrchestrator:
         output: BaseModel,
         routing_version: str,
     ) -> None:
-        """Finish ``succeeded``; the output is stored only when the caller asked (spec 4.5)."""
+        """Finish ``succeeded``; the output is stored only when the caller asked (spec 4.5).
+
+        An async request always stores it: ``get_output`` is the only way to read it later.
+        """
+        fence = _EXECUTION_FENCE.get()
+        if fence is not None:
+            await self._complete_fenced(
+                fence, "succeeded", None, output.model_dump(mode="json"), routing_version
+            )
+            return
         async with self._sessions() as session, session.begin():
             await request_repo.complete_request(
                 session,
@@ -777,6 +978,61 @@ class AiOrchestrator:
                 routing_version=routing_version,
                 now=self._clock.now(),
             )
+
+    async def _complete_fenced(
+        self,
+        fence: LeaseFence,
+        status: Literal["succeeded", "failed"],
+        error_code: AiErrorCode | None,
+        output_payload: dict[str, object] | None,
+        routing_version: str | None,
+    ) -> None:
+        """The completion of spec 8.1: one fenced transaction that ends the request, clears the
+        lease and publishes ``ai.request_completed`` or ``ai.request_failed``.
+
+        When the fence no longer holds (0 rows) nothing is written and no event is published, so a
+        fenced-out or repeated completion has no effect.
+        """
+        now = self._clock.now()
+        async with self._sessions() as session, session.begin():
+            done = await request_repo.complete_async_request(
+                session,
+                fence,
+                status=status,
+                error_code=None if error_code is None else error_code.value,
+                output_payload=output_payload,
+                routing_version=routing_version,
+                now=now,
+            )
+            if done is None:
+                return
+            event: AiRequestCompleted | AiRequestFailed
+            if error_code is None:
+                event = AiRequestCompleted(
+                    aggregate_type=AI_REQUEST_AGGREGATE,
+                    aggregate_id=fence.request_id,
+                    workspace_id=done.workspace_id,
+                    occurred_at=now,
+                    task=done.task,
+                    output_schema_name=done.output_schema_name,
+                    output_schema_version=done.output_schema_version,
+                    attempts=done.attempts,
+                    input_units=done.input_units,
+                    output_units=done.output_units,
+                    cost_micro_usd=done.cost_micro_usd,
+                )
+            else:
+                event = AiRequestFailed(
+                    aggregate_type=AI_REQUEST_AGGREGATE,
+                    aggregate_id=fence.request_id,
+                    workspace_id=done.workspace_id,
+                    occurred_at=now,
+                    task=done.task,
+                    error_code=error_code.value,
+                    attempts=done.attempts,
+                    cost_micro_usd=done.cost_micro_usd,
+                )
+            await publish(session, event)
 
 
 class _RoutingDecided:
@@ -790,6 +1046,19 @@ class _RoutingDecided:
 
     def __init__(self) -> None:
         self.routing_version: str | None = None
+
+
+def _fence_kwargs() -> dict[str, LeaseFence]:
+    """``{"fence": ...}`` inside an async execution, ``{}`` for ``run``, so the synchronous path
+    calls the budget coordinator exactly as it did before the async path existed."""
+    fence = _EXECUTION_FENCE.get()
+    return {} if fence is None else {"fence": fence}
+
+
+def _fingerprint(request: AiTaskRequest) -> str:
+    """A digest of the whole request, label included, for the idempotency check (AC-39, AC-62)."""
+    canonical = json.dumps(request.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def _log_estimated_usage(

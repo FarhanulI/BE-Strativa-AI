@@ -351,6 +351,8 @@ def test_public_methods_take_no_free_text_parameters() -> None:
         "budget_row_id": "UUID",
         "outcome": "SettlementOutcome",
         "limit_micro_usd": "int",
+        # T-029: the lease of an async execution: a request id, a worker id and an epoch.
+        "fence": "LeaseFence | None",
     }
     for method in (BudgetCoordinator.reserve_for_call, BudgetCoordinator.settle_call):
         for name, parameter in inspect.signature(method).parameters.items():

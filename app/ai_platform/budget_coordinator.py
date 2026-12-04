@@ -30,9 +30,11 @@ import structlog
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.ai_platform import budget_repository as repo
+from app.ai_platform import request_repository as request_repo
 from app.ai_platform.config import AiPlatformConfig
 from app.ai_platform.errors import AiBudgetExceeded
 from app.ai_platform.events import AI_BUDGET_AGGREGATE, AiBudgetExhausted, AiBudgetThresholdReached
+from app.ai_platform.request_repository import LeaseFence
 from app.core import Clock
 from app.events_outbox import DomainEvent, OutboxEvent, publish
 from app.observability_audit import AuditRecord, append_audit
@@ -147,11 +149,15 @@ class BudgetCoordinator:
         workspace_id: UUID | None,
         estimate_micro_usd: int,
         usage_record_params: ReservationParams,
+        *,
+        fence: LeaseFence | None = None,
     ) -> ReservationResult:
         """Reserve ``estimate`` for one call and write its ``reserved`` usage record.
 
-        One transaction (spec 12.3): ensure the row, reserve, insert the record, commit. When the
-        reservation is refused, the same transaction records the refusal, publishes
+        One transaction (spec 12.3): ensure the row, reserve, insert the record, commit. With a
+        ``fence`` (async execution, spec 8.1) the transaction opens with the fence statement and
+        raises ``LeaseLostError`` with no change when the worker no longer owns the request.
+        When the reservation is refused, the same transaction records the refusal, publishes
         ``ai.budget_exhausted`` with its audit record on the FIRST refusal only, and commits. Only
         then ``AiBudgetExceeded`` is raised. A refusal writes no usage row and reserves nothing.
         """
@@ -163,6 +169,8 @@ class BudgetCoordinator:
         period = repo.period_start_for(now)
 
         async with self._sessions() as session, session.begin():
+            if fence is not None:
+                await request_repo.hold_lease(session, fence, now)
             budget_row_id = await repo.ensure_budget_row(
                 session, scope, workspace_id, period, limit, now
             )
@@ -233,8 +241,14 @@ class BudgetCoordinator:
         estimate_micro_usd: int,
         outcome: SettlementOutcome,
         limit_micro_usd: int,
+        *,
+        fence: LeaseFence | None = None,
     ) -> repo.SettleResult:
         """Settle one call in ONE transaction; publish the 80 % event in the same transaction.
+
+        With a ``fence`` (async execution, spec 8.1) the transaction opens with the fence statement.
+        A fenced-out worker gets ``LeaseLostError`` and changes nothing: its usage record stays
+        ``reserved`` for the reaper.
 
         ``limit_micro_usd`` is the current configured limit (see ``limit_for_scope``). If the
         warning flag was newly set, ``ai.budget_threshold_reached`` and its audit record are written
@@ -247,6 +261,8 @@ class BudgetCoordinator:
         now = self._clock.now()
 
         async with self._sessions() as session, session.begin():
+            if fence is not None:
+                await request_repo.hold_lease(session, fence, now)
             result = await repo.settle(
                 session,
                 usage_record_id,

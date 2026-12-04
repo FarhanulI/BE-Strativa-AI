@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Literal
 from uuid import UUID
 
@@ -281,4 +281,402 @@ async def get_request_snapshot(session: AsyncSession, request_id: UUID) -> Reque
         cost_micro_usd=row.cost_micro_usd,
         completed_at=row.completed_at,
         content_purged_at=row.content_purged_at,
+    )
+
+
+# --------------------------------------------------------------------------------------------
+# Async request (T-029, spec 4.1, 5.2)
+# --------------------------------------------------------------------------------------------
+
+_INSERT_ASYNC = """
+INSERT INTO ai_requests
+    (id, scope, workspace_id, requested_by_user_id, actor_type, task, output_schema_name,
+     output_schema_version, instructions_version, mode, status, idempotency_key,
+     request_fingerprint, input_payload, lease_epoch, correlation_request_id, queued_at,
+     created_at, updated_at)
+VALUES
+    (:id, :scope, :workspace_id, :requested_by_user_id, :actor_type, :task, :schema_name,
+     :schema_version, :instructions_version, 'async', 'queued', :idempotency_key,
+     :fingerprint, CAST(:input_payload AS jsonb), 0, :correlation, :now, :now, :now)
+"""
+
+_SELECT_BY_KEY = """
+SELECT r.id, r.task, r.status, r.error_code, r.request_fingerprint,
+       r.input_units, r.output_units, r.cost_micro_usd,
+       (SELECT count(*) FROM ai_usage_records u WHERE u.request_id = r.id) AS call_count
+FROM ai_requests r
+WHERE r.workspace_id = :workspace_id AND r.idempotency_key = :idempotency_key
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class AsyncRequestView:
+    """What ``submit`` returns for a stored async request: metadata only, never content."""
+
+    id: UUID
+    task: str
+    status: str
+    error_code: str | None
+    fingerprint: str
+    input_units: int
+    output_units: int
+    cost_micro_usd: int
+    call_count: int
+
+
+async def find_async_request(
+    session: AsyncSession, workspace_id: UUID, idempotency_key: UUID
+) -> AsyncRequestView | None:
+    """The workspace's async request stored under ``idempotency_key``, or None."""
+    _uuid("workspace_id", workspace_id)
+    _uuid("idempotency_key", idempotency_key)
+    row = (
+        await session.execute(
+            text(_SELECT_BY_KEY),
+            {"workspace_id": workspace_id, "idempotency_key": idempotency_key},
+        )
+    ).first()
+    if row is None:
+        return None
+    return AsyncRequestView(
+        id=row.id,
+        task=row.task,
+        status=row.status,
+        error_code=row.error_code,
+        fingerprint=row.request_fingerprint,
+        input_units=row.input_units,
+        output_units=row.output_units,
+        cost_micro_usd=row.cost_micro_usd,
+        call_count=int(row.call_count),
+    )
+
+
+async def insert_async_request(
+    session: AsyncSession,
+    *,
+    workspace_id: UUID,
+    requested_by_user_id: UUID | None,
+    actor_type: str,
+    task: str,
+    output_schema_name: str,
+    output_schema_version: int,
+    instructions_version: str | None,
+    idempotency_key: UUID,
+    fingerprint: str,
+    input_payload: object,
+    correlation_request_id: str,
+    now: datetime,
+) -> UUID:
+    """Insert a ``queued`` async request (``mode='async'``, ``lease_epoch = 0``), return its id.
+
+    The caller publishes ``ai.request_queued`` in the same transaction and commits. A second insert
+    for the same workspace and key violates the unique index; the caller handles that race.
+    """
+    if requested_by_user_id is not None:
+        _uuid("requested_by_user_id", requested_by_user_id)
+    if actor_type not in _ACTORS:
+        raise ValueError("actor_type must be 'user', 'system' or 'worker'")
+    if task not in _TASKS:
+        raise ValueError("task is not a registered task")
+    _check_schema(task, output_schema_name, output_schema_version)
+    validate_instructions_version(instructions_version)
+    _uuid("workspace_id", workspace_id)
+    _uuid("idempotency_key", idempotency_key)
+    if not isinstance(fingerprint, str) or len(fingerprint) != 64:
+        raise ValueError("fingerprint must be a 64-character digest")
+    if not isinstance(correlation_request_id, str) or not correlation_request_id:
+        raise ValueError("correlation_request_id must be a non-empty string")
+    _aware("now", now)
+
+    request_id = new_uuid7(now)
+    await session.execute(
+        text(_INSERT_ASYNC),
+        {
+            "id": request_id,
+            "scope": "workspace",
+            "workspace_id": workspace_id,
+            "requested_by_user_id": requested_by_user_id,
+            "actor_type": actor_type,
+            "task": task,
+            "schema_name": output_schema_name,
+            "schema_version": output_schema_version,
+            "instructions_version": instructions_version,
+            "idempotency_key": idempotency_key,
+            "fingerprint": fingerprint,
+            "input_payload": json.dumps(input_payload, separators=(",", ":"), default=str),
+            "correlation": correlation_request_id,
+            "now": now,
+        },
+    )
+    return request_id
+
+
+# --------------------------------------------------------------------------------------------
+# Async execution: claim, heartbeat, fence, completion (T-029, spec 8.1)
+# --------------------------------------------------------------------------------------------
+
+
+class LeaseLostError(Exception):
+    """The worker no longer owns the request (spec 8.1, E-1). Carries no content."""
+
+    def __init__(self) -> None:
+        super().__init__("The request lease is no longer held")
+
+
+@dataclass(frozen=True, slots=True)
+class LeaseFence:
+    """The identity a worker keeps for one execution: request, worker and the claimed epoch."""
+
+    request_id: UUID
+    worker_id: str
+    epoch: int
+
+
+@dataclass(frozen=True, slots=True)
+class AsyncExecutionView:
+    """What a worker loads after claiming: persisted data, never a workspace from a payload."""
+
+    id: UUID
+    workspace_id: UUID
+    task: str
+    output_schema_version: int
+    input_payload: dict[str, Any]
+    correlation_request_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class AsyncCompletion:
+    """The figures of a request that this call completed, for the completion event."""
+
+    workspace_id: UUID
+    task: str
+    output_schema_name: str
+    output_schema_version: int
+    attempts: int
+    input_units: int
+    output_units: int
+    cost_micro_usd: int
+
+
+# The claim of spec 8.1: one conditional UPDATE. Zero rows means another worker owns the request,
+# or it is already terminal. The epoch strictly increases with every claim.
+_CLAIM = """
+UPDATE ai_requests
+SET status = 'running',
+    lease_owner = :worker,
+    lease_epoch = lease_epoch + 1,
+    lease_expires_at = :expires_at,
+    heartbeat_at = :now,
+    attempt_count = attempt_count + 1,
+    started_at = COALESCE(started_at, :now),
+    updated_at = :now
+WHERE id = :id AND mode = 'async'
+  AND (status = 'queued' OR (status = 'running' AND lease_expires_at < :now))
+RETURNING lease_epoch
+"""
+
+_HEARTBEAT = """
+UPDATE ai_requests
+SET heartbeat_at = :now, lease_expires_at = :expires_at, updated_at = :now
+WHERE id = :id AND lease_owner = :worker AND lease_epoch = :epoch AND status = 'running'
+RETURNING id
+"""
+
+# The fence statement that opens every reservation and settlement transaction (spec 8.1, E-1).
+_FENCE = """
+UPDATE ai_requests SET updated_at = :now
+WHERE id = :id AND lease_owner = :worker AND lease_epoch = :epoch AND status = 'running'
+RETURNING id
+"""
+
+_SELECT_EXECUTION = """
+SELECT id, workspace_id, task, output_schema_version, input_payload, correlation_request_id
+FROM ai_requests WHERE id = :id
+"""
+
+_LAST_ATTEMPT_NO = (
+    "SELECT COALESCE(MAX(attempt_no), 0) FROM ai_usage_records WHERE request_id = :id"
+)
+
+_SETTLED_COUNT = (
+    "(SELECT count(*) FROM ai_usage_records u "
+    "WHERE u.request_id = r.id AND u.status IN ('succeeded', 'failed', 'abandoned'))"
+)
+
+# Like ``_COMPLETE`` but fenced on the lease, clearing it, and returning the event figures.
+_COMPLETE_FENCED = f"""
+UPDATE ai_requests r
+SET status = :status,
+    error_code = :error_code,
+    completed_at = :now,
+    routing_version = COALESCE(:routing_version, r.routing_version),
+    output_payload = COALESCE(CAST(:output_payload AS jsonb), r.output_payload),
+    input_units = {_SUM_OF.format(column="input_units")},
+    output_units = {_SUM_OF.format(column="output_units")},
+    cost_micro_usd = {_SUM_OF.format(column="cost_micro_usd")},
+    lease_owner = NULL,
+    lease_expires_at = NULL,
+    updated_at = :now
+WHERE r.id = :id AND r.status = 'running' AND r.lease_owner = :worker AND r.lease_epoch = :epoch
+RETURNING r.workspace_id, r.task, r.output_schema_name, r.output_schema_version,
+          r.input_units, r.output_units, r.cost_micro_usd, {_SETTLED_COUNT} AS attempts
+"""
+
+
+def _check_lease_args(worker_id: object, lease_seconds: object) -> None:
+    if not isinstance(worker_id, str) or not worker_id:
+        raise ValueError("worker_id must be a non-empty string")
+    if type(lease_seconds) is not int or lease_seconds <= 0:
+        raise ValueError("lease_seconds must be a positive int")
+
+
+async def claim_async_request(
+    session: AsyncSession,
+    request_id: UUID,
+    *,
+    worker_id: str,
+    now: datetime,
+    lease_seconds: int,
+) -> int | None:
+    """Claim a ``queued`` request, or a ``running`` one whose lease lapsed; return the new epoch.
+
+    Returns ``None`` when no row matched (a live lease, a terminal request or an unknown id): the
+    caller returns without effect (spec 8.1).
+    """
+    _uuid("request_id", request_id)
+    _check_lease_args(worker_id, lease_seconds)
+    _aware("now", now)
+    row = (
+        await session.execute(
+            text(_CLAIM),
+            {
+                "id": request_id,
+                "worker": worker_id,
+                "now": now,
+                "expires_at": now + timedelta(seconds=lease_seconds),
+            },
+        )
+    ).first()
+    return None if row is None else int(row.lease_epoch)
+
+
+async def heartbeat_async_request(
+    session: AsyncSession,
+    request_id: UUID,
+    *,
+    worker_id: str,
+    epoch: int,
+    now: datetime,
+    lease_seconds: int,
+) -> bool:
+    """Extend the lease; False (and no change) when the worker or epoch is no longer current."""
+    _uuid("request_id", request_id)
+    _check_lease_args(worker_id, lease_seconds)
+    if type(epoch) is not int or epoch < 1:
+        raise ValueError("epoch must be a positive int")
+    _aware("now", now)
+    result = await session.execute(
+        text(_HEARTBEAT),
+        {
+            "id": request_id,
+            "worker": worker_id,
+            "epoch": epoch,
+            "now": now,
+            "expires_at": now + timedelta(seconds=lease_seconds),
+        },
+    )
+    return result.first() is not None
+
+
+async def hold_lease(session: AsyncSession, fence: LeaseFence, now: datetime) -> None:
+    """Open a transaction with the fence statement (spec 8.1); raise ``LeaseLostError`` on 0 rows.
+
+    The UPDATE also locks the request row, so within one transaction the lock order is the request
+    row first, then its usage and budget rows.
+    """
+    _aware("now", now)
+    result = await session.execute(
+        text(_FENCE),
+        {"id": fence.request_id, "worker": fence.worker_id, "epoch": fence.epoch, "now": now},
+    )
+    if result.first() is None:
+        raise LeaseLostError()
+
+
+async def load_async_execution(session: AsyncSession, request_id: UUID) -> AsyncExecutionView:
+    """Read what execution needs from the row. The payload stays in memory and is never logged."""
+    _uuid("request_id", request_id)
+    row = (await session.execute(text(_SELECT_EXECUTION), {"id": request_id})).one()
+    if row.workspace_id is None or not isinstance(row.input_payload, dict):
+        raise ValueError("an async request needs a workspace and an input payload")
+    return AsyncExecutionView(
+        id=row.id,
+        workspace_id=row.workspace_id,
+        task=row.task,
+        output_schema_version=row.output_schema_version,
+        input_payload=row.input_payload,
+        correlation_request_id=row.correlation_request_id,
+    )
+
+
+async def last_attempt_no(session: AsyncSession, request_id: UUID) -> int:
+    """The highest ``attempt_no`` of the request's usage records (0 when it has none)."""
+    _uuid("request_id", request_id)
+    return int((await session.execute(text(_LAST_ATTEMPT_NO), {"id": request_id})).scalar_one())
+
+
+async def complete_async_request(
+    session: AsyncSession,
+    fence: LeaseFence,
+    *,
+    status: str,
+    error_code: str | None,
+    output_payload: dict[str, Any] | None = None,
+    routing_version: str | None = None,
+    now: datetime,
+) -> AsyncCompletion | None:
+    """Complete the request in ONE statement fenced on the lease; ``None`` when it was not ours.
+
+    Same rules as ``complete_request``, and the lease is cleared. ``None`` means 0 rows matched: the
+    worker was fenced out or the request was already completed, so nothing changed.
+    """
+    if status not in _COMPLETION_STATUSES:
+        raise ValueError("status must be 'succeeded' or 'failed'")
+    if status == "succeeded":
+        if error_code is not None:
+            raise ValueError("a succeeded request must not have an error_code")
+    elif not isinstance(error_code, str) or error_code not in _ERROR_CODES:
+        raise ValueError("a failed request needs a valid error_code")
+    payload_json: str | None = None
+    if output_payload is not None:
+        if status != "succeeded":
+            raise ValueError("only a succeeded request may carry an output_payload")
+        payload_json = _output_json(output_payload)
+    _aware("now", now)
+    row = (
+        await session.execute(
+            text(_COMPLETE_FENCED),
+            {
+                "id": fence.request_id,
+                "worker": fence.worker_id,
+                "epoch": fence.epoch,
+                "status": status,
+                "error_code": error_code,
+                "now": now,
+                "routing_version": routing_version,
+                "output_payload": payload_json,
+            },
+        )
+    ).first()
+    if row is None:
+        return None
+    return AsyncCompletion(
+        workspace_id=row.workspace_id,
+        task=row.task,
+        output_schema_name=row.output_schema_name,
+        output_schema_version=row.output_schema_version,
+        attempts=int(row.attempts),
+        input_units=int(row.input_units),
+        output_units=int(row.output_units),
+        cost_micro_usd=int(row.cost_micro_usd),
     )

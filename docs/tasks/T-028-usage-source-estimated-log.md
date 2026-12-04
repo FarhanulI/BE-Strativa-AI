@@ -1,7 +1,7 @@
 # T-028: Log `usage_source="estimated"` in the orchestrator settlement path (CP-6)
 
 - **Module and phase:** ai_platform, Phase 2 (follow-up to T-027; not part of T-008-C)
-- **State:** Implemented (awaiting owner result review; checkpoints 1 to 3 done; checkpoint 1 done 2026-11-28; made Ready by the owner 2026-11-28; plan approved as written; created 2026-11-28 after the owner approved CP-6)
+- **State:** Accepted (result review accepted by the owner 2026-11-28; implemented and evidenced as below; checkpoints 1 to 3 done; checkpoint 1 done 2026-11-28; made Ready by the owner 2026-11-28; plan approved as written; created 2026-11-28 after the owner approved CP-6)
 - **Requirement IDs:**
   - Invariants: INV-14 (cost never undercounts; estimated units still settle and round up), INV-18 (no content in logs: ids and fixed codes only).
   - Acceptance criteria: AC-29 (a successful call's usage row carries units and the formula cost; the reported-units path must stay unchanged).
@@ -82,3 +82,5 @@ When a successful provider response reports no input or output units, the orches
 
 ## Review and approval
 Made `Ready` by the owner on 2026-11-28 ("Make T-028 Ready and approve the plan"). The plan is approved as written, including the default that a call whose units were all reported writes no record. Result review at milestone end unless the owner asks earlier; a fresh-context `spec-auditor` runs before `Verified`.
+
+Result review accepted by the owner on 2026-11-28 ("Accept T-028 result review"). The task stays below `Verified` because INV-14 and INV-18 are partial rows; see the verification record.
