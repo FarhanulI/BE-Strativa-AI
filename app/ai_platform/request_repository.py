@@ -680,3 +680,197 @@ async def complete_async_request(
         output_units=int(row.output_units),
         cost_micro_usd=int(row.cost_micro_usd),
     )
+
+
+# --------------------------------------------------------------------------------------------
+# Reaper statements (T-029, spec 8.2)
+# --------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class ExpiredLease:
+    """A ``running`` async request whose lease ended long ago, as the reaper read it."""
+
+    id: UUID
+    lease_epoch: int
+    lease_expires_at: datetime
+    attempt_count: int
+
+
+# Candidates only: the reaper reads them, then acts through a separate conditional statement, so a
+# row that changes in between is simply not affected. ``lease_expires_at`` is compared to a cutoff
+# the caller computes as ``now - lease_seconds`` (the grace period of spec 8.2).
+_SELECT_EXPIRED = """
+SELECT id, lease_epoch, lease_expires_at, attempt_count
+FROM ai_requests
+WHERE mode = 'async' AND status = 'running' AND lease_expires_at < :cutoff
+ORDER BY lease_expires_at
+LIMIT :batch
+"""
+
+# ``queued_at`` is set by ``submit``; the ``ix_ai_requests_queued_at`` index serves this scan.
+_SELECT_QUEUED_STALE = """
+SELECT id FROM ai_requests
+WHERE mode = 'async' AND status = 'queued' AND queued_at < :cutoff
+ORDER BY queued_at
+LIMIT :batch
+"""
+
+# The record's request decides the age threshold (spec 8.2): async 2 x the lease, sync 420 s.
+_SELECT_STALE_RECORDS = """
+SELECT u.id
+FROM ai_usage_records u JOIN ai_requests r ON r.id = u.request_id
+WHERE u.status = 'reserved'
+  AND ((r.mode = 'async' AND u.started_at < :async_cutoff)
+    OR (r.mode = 'sync' AND u.started_at < :sync_cutoff))
+ORDER BY u.started_at
+LIMIT :batch
+"""
+
+_SELECT_STALE_SYNC = """
+SELECT id FROM ai_requests
+WHERE mode = 'sync' AND status = 'running' AND started_at < :cutoff
+ORDER BY started_at
+LIMIT :batch
+"""
+
+# Conditioned on the epoch and the lease end the reaper read, so it cannot overwrite a newer claim.
+_FAIL_EXPIRED = f"""
+UPDATE ai_requests r
+SET status = 'failed',
+    error_code = 'execution_abandoned',
+    completed_at = :now,
+    input_units = {_SUM_OF.format(column="input_units")},
+    output_units = {_SUM_OF.format(column="output_units")},
+    cost_micro_usd = {_SUM_OF.format(column="cost_micro_usd")},
+    lease_owner = NULL,
+    lease_expires_at = NULL,
+    updated_at = :now
+WHERE r.id = :id AND r.mode = 'async' AND r.status = 'running'
+  AND r.lease_epoch = :epoch AND r.lease_expires_at = :lease_expires_at
+RETURNING r.workspace_id, r.task, r.output_schema_name, r.output_schema_version,
+          r.input_units, r.output_units, r.cost_micro_usd, {_SETTLED_COUNT} AS attempts
+"""
+
+# A sync request has no lease, so its age (``started_at``) is the only guard. The status check makes
+# the update a no-op for a request that finished after the reaper listed it.
+_FAIL_STALE_SYNC = f"""
+UPDATE ai_requests r
+SET status = 'failed',
+    error_code = 'execution_abandoned',
+    completed_at = :now,
+    input_units = {_SUM_OF.format(column="input_units")},
+    output_units = {_SUM_OF.format(column="output_units")},
+    cost_micro_usd = {_SUM_OF.format(column="cost_micro_usd")},
+    updated_at = :now
+WHERE r.id = :id AND r.mode = 'sync' AND r.status = 'running' AND r.started_at < :cutoff
+RETURNING r.id
+"""
+
+
+def _batch(batch: object) -> int:
+    if type(batch) is not int or batch <= 0:
+        raise ValueError("batch must be a positive int")
+    return batch
+
+
+async def find_expired_leases(
+    session: AsyncSession, *, cutoff: datetime, batch: int
+) -> list[ExpiredLease]:
+    """``running`` async requests whose lease ended before ``cutoff`` (oldest first)."""
+    _aware("cutoff", cutoff)
+    rows = await session.execute(text(_SELECT_EXPIRED), {"cutoff": cutoff, "batch": _batch(batch)})
+    return [
+        ExpiredLease(
+            id=row.id,
+            lease_epoch=int(row.lease_epoch),
+            lease_expires_at=row.lease_expires_at,
+            attempt_count=int(row.attempt_count),
+        )
+        for row in rows
+    ]
+
+
+async def find_stale_queued(session: AsyncSession, *, cutoff: datetime, batch: int) -> list[UUID]:
+    """Ids of ``queued`` async requests submitted before ``cutoff`` (a lost job message)."""
+    _aware("cutoff", cutoff)
+    rows = await session.execute(
+        text(_SELECT_QUEUED_STALE), {"cutoff": cutoff, "batch": _batch(batch)}
+    )
+    return [row.id for row in rows]
+
+
+async def find_stale_reserved_records(
+    session: AsyncSession, *, async_cutoff: datetime, sync_cutoff: datetime, batch: int
+) -> list[UUID]:
+    """Ids of ``reserved`` usage records older than the threshold of their request's mode."""
+    _aware("async_cutoff", async_cutoff)
+    _aware("sync_cutoff", sync_cutoff)
+    rows = await session.execute(
+        text(_SELECT_STALE_RECORDS),
+        {"async_cutoff": async_cutoff, "sync_cutoff": sync_cutoff, "batch": _batch(batch)},
+    )
+    return [row.id for row in rows]
+
+
+async def find_stale_sync_requests(
+    session: AsyncSession, *, cutoff: datetime, batch: int
+) -> list[UUID]:
+    """Ids of ``sync`` requests still ``running`` since before ``cutoff``."""
+    _aware("cutoff", cutoff)
+    rows = await session.execute(
+        text(_SELECT_STALE_SYNC), {"cutoff": cutoff, "batch": _batch(batch)}
+    )
+    return [row.id for row in rows]
+
+
+async def fail_expired_request(
+    session: AsyncSession,
+    request_id: UUID,
+    *,
+    epoch: int,
+    lease_expires_at: datetime,
+    now: datetime,
+) -> AsyncCompletion | None:
+    """End an abandoned async request ``failed`` / ``execution_abandoned`` in ONE statement.
+
+    It matches only the claim the reaper read (``lease_epoch`` and ``lease_expires_at``), so it
+    cannot overwrite a newer claim (INV-28). ``None`` means 0 rows: nothing changed and the caller
+    publishes nothing. Otherwise the caller publishes ``ai.request_failed`` in the same transaction.
+    """
+    _uuid("request_id", request_id)
+    if type(epoch) is not int or epoch < 1:
+        raise ValueError("epoch must be a positive int")
+    _aware("lease_expires_at", lease_expires_at)
+    _aware("now", now)
+    row = (
+        await session.execute(
+            text(_FAIL_EXPIRED),
+            {"id": request_id, "epoch": epoch, "lease_expires_at": lease_expires_at, "now": now},
+        )
+    ).first()
+    if row is None:
+        return None
+    return AsyncCompletion(
+        workspace_id=row.workspace_id,
+        task=row.task,
+        output_schema_name=row.output_schema_name,
+        output_schema_version=row.output_schema_version,
+        attempts=int(row.attempts),
+        input_units=int(row.input_units),
+        output_units=int(row.output_units),
+        cost_micro_usd=int(row.cost_micro_usd),
+    )
+
+
+async def fail_stale_sync_request(
+    session: AsyncSession, request_id: UUID, *, cutoff: datetime, now: datetime
+) -> bool:
+    """End a sync request that stayed ``running`` past ``cutoff`` (spec 8.2, I); no event."""
+    _uuid("request_id", request_id)
+    _aware("cutoff", cutoff)
+    _aware("now", now)
+    result = await session.execute(
+        text(_FAIL_STALE_SYNC), {"id": request_id, "cutoff": cutoff, "now": now}
+    )
+    return result.first() is not None

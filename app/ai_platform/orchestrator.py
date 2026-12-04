@@ -40,7 +40,7 @@ import json
 from collections.abc import Awaitable
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Literal, NoReturn
 from uuid import UUID
 
@@ -135,6 +135,9 @@ ROUTING_VERSION = "router-10.2-r1"
 # it, so the shared attempt logic runs fenced without every signature carrying it. Each asyncio
 # task works on a copy of the context, so concurrent executions never see each other's fence.
 _EXECUTION_FENCE: ContextVar[LeaseFence | None] = ContextVar("ai_execution_fence", default=None)
+# Set by the heartbeat loop when its update matched 0 rows (spec 8.1, lost lease). While it is set
+# the worker changes no state: it neither settles, abandons nor completes anything.
+_LEASE_LOST: ContextVar[asyncio.Event | None] = ContextVar("ai_lease_lost", default=None)
 
 # Errors that ``_run_routed`` raises only after it ended the request itself (a refusal or a terminal
 # failure); ``execute_request`` returns normally on them (spec 8.1, no queue retry).
@@ -201,7 +204,11 @@ class AiOrchestrator:
         *,
         tasks: AiTaskRegistry | None = None,
         schemas: OutputSchemaRegistry | None = None,
+        heartbeat_poll_seconds: float = 1.0,
     ) -> None:
+        # The heartbeat loop wakes this often (real time) only to read the injected clock; it
+        # beats when ``heartbeat_seconds`` of clock time passed (INV-22: time comes from Clock).
+        self._heartbeat_poll_seconds = heartbeat_poll_seconds
         self._sessions = sessions
         self._config = config
         self._catalog = catalog
@@ -550,6 +557,10 @@ class AiOrchestrator:
             # abandons it and charges its estimate (8.2, INV-14).
             raise
         except BaseException:
+            if _lease_is_lost():
+                # The heartbeat lost the lease and cancelled this call: the record is left for
+                # the reaper (spec 8.1); this worker changes no state.
+                raise
             # T-023 (D-B): the call was reserved but not settled. Abandon it at its estimate
             # (INV-14) so no reservation is left behind, then re-raise unchanged. A record that
             # was settled meanwhile is left alone.
@@ -797,6 +808,9 @@ class AiOrchestrator:
         request ``execution_abandoned`` and is re-raised.
         """
         now = self._clock.now()
+        # Step 1: claim, load and number the attempts in one short transaction. The claim is the
+        # single conditional UPDATE of spec 8.1; ``None`` means 0 rows (the request is terminal,
+        # another worker holds a live lease, or the id is unknown), so this delivery is a no-op.
         async with self._sessions() as session, session.begin():
             epoch = await request_repo.claim_async_request(
                 session,
@@ -807,11 +821,61 @@ class AiOrchestrator:
             )
             if epoch is None:
                 return
+            # The workspace and the input come from the stored row, never from the job payload.
             stored = await request_repo.load_async_execution(session, request_id)
+            # A later claim continues the attempt numbers after records an earlier claim left.
             attempt_offset = await request_repo.last_attempt_no(session, request_id)
 
+        # Step 2: from here the claimed epoch is this worker's fence for the whole execution.
         fence = LeaseFence(request_id=request_id, worker_id=worker_id, epoch=epoch)
-        marker = _EXECUTION_FENCE.set(fence)
+        lost = asyncio.Event()
+        fence_marker = _EXECUTION_FENCE.set(fence)
+        lost_marker = _LEASE_LOST.set(lost)
+        try:
+            # Both tasks copy the context now, so they share the fence and the lost-lease flag.
+            # ``work`` does the request; ``beat`` keeps the lease alive while ``work`` is waiting on
+            # the provider (a call can outlast the 180 s lease, so a heartbeat is not optional).
+            work = asyncio.ensure_future(
+                self._execute_claimed(request_id, stored, now, attempt_offset)
+            )
+            beat = asyncio.ensure_future(self._heartbeat_loop(fence, lost))
+            try:
+                # Normally ``work`` ends first. ``beat`` ends first only when the lease was lost.
+                await asyncio.wait({work, beat}, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                # Whichever task is still running is cancelled: the heartbeat must not outlive the
+                # execution (INV-17), and a work task whose lease is lost must stop its provider
+                # call. This also runs when this coroutine itself is cancelled (a worker shutdown),
+                # in which case ``work`` runs its own cleanup for an unexpected end.
+                for task in (work, beat):
+                    if not task.done():
+                        task.cancel()
+                outcomes = await asyncio.gather(work, beat, return_exceptions=True)
+            if lost.is_set():
+                # Fenced out (INV-28): another claim owns the request now. The call was cancelled
+                # and nothing further is changed; the reaper handles this worker's reserved record.
+                return
+            if isinstance(outcomes[0], BaseException):
+                # An unexpected fault in ``work`` (it already ended the request
+                # ``execution_abandoned``): re-raise so the queue applies its retry policy.
+                raise outcomes[0]
+        finally:
+            _LEASE_LOST.reset(lost_marker)
+            _EXECUTION_FENCE.reset(fence_marker)
+
+    async def _execute_claimed(
+        self,
+        request_id: UUID,
+        stored: request_repo.AsyncExecutionView,
+        started_at: datetime,
+        attempt_offset: int,
+    ) -> None:
+        """The claimed request's routing, attempts and completion, under the execution fence.
+
+        Runs as its own task so the heartbeat loop can cancel it. It reuses the sync path's
+        ``_run_routed`` (Router, fallback, repair, settlement); the fence read from the context
+        makes every reservation, settlement and completion conditional on the lease.
+        """
         decided = _RoutingDecided()
         try:
             ctx = AiCallContext.for_worker(
@@ -823,17 +887,66 @@ class AiOrchestrator:
                 output_schema_version=stored.output_schema_version,
             )
             await self._run_routed(
-                ctx, request, validated, request_id, now, decided, attempt_offset=attempt_offset
+                ctx,
+                request,
+                validated,
+                request_id,
+                started_at,
+                decided,
+                attempt_offset=attempt_offset,
             )
         except LeaseLostError:
+            # A fenced statement matched 0 rows: the lease is gone. No further state change.
             return
         except _ENDED_BY_RUN:
+            # ``_run_routed`` already ended the request (a refusal, missing credentials, an invalid
+            # output). Return normally so the queue does not retry and pay for the call again.
             return
         except BaseException:
-            await self._fail_open_request(request_id, decided.routing_version)
+            # An unexpected fault or a cancellation. End the request ``execution_abandoned`` (a
+            # fenced no-op if the lease is not ours), unless the lease was lost: then this worker
+            # must change nothing at all.
+            if not _lease_is_lost():
+                await self._fail_open_request(request_id, decided.routing_version)
             raise
-        finally:
-            _EXECUTION_FENCE.reset(marker)
+
+    async def _heartbeat_loop(self, fence: LeaseFence, lost: asyncio.Event) -> None:
+        """Extend the lease every ``heartbeat_seconds`` of clock time (spec 8.1).
+
+        Returns after setting ``lost`` when the update matches 0 rows (another claim, or the
+        request ended); runs until cancelled otherwise. A failed attempt (a database error) is
+        retried at the next poll: the lease only lapses if beats keep failing, and the fence then
+        protects every later state change.
+        """
+        interval = timedelta(seconds=self._config.heartbeat_seconds)
+        last = self._clock.now()
+        while True:
+            # The real-time sleep only sets how often the clock is looked at. Whether a beat is due
+            # is decided on the injected clock, so tests drive it with FakeClock (INV-22).
+            await asyncio.sleep(self._heartbeat_poll_seconds)
+            now = self._clock.now()
+            if now - last < interval:
+                continue
+            try:
+                # The fenced heartbeat of spec 8.1: it matches only this worker's own epoch.
+                async with self._sessions() as session, session.begin():
+                    alive = await request_repo.heartbeat_async_request(
+                        session,
+                        fence.request_id,
+                        worker_id=fence.worker_id,
+                        epoch=fence.epoch,
+                        now=now,
+                        lease_seconds=self._config.lease_seconds,
+                    )
+            except Exception:
+                # Transient fault (database): keep ``last`` unchanged so the next poll retries.
+                continue
+            if not alive:
+                # Set the flag BEFORE the work task is cancelled (the caller does that once this
+                # task returns), so the work task's cleanup sees it and abandons nothing.
+                lost.set()
+                return
+            last = now
 
     async def _stored_request(
         self, workspace_id: UUID, idempotency_key: UUID, fingerprint: str
@@ -1046,6 +1159,12 @@ class _RoutingDecided:
 
     def __init__(self) -> None:
         self.routing_version: str | None = None
+
+
+def _lease_is_lost() -> bool:
+    """True when this execution's heartbeat found the lease taken (spec 8.1)."""
+    lost = _LEASE_LOST.get()
+    return lost is not None and lost.is_set()
 
 
 def _fence_kwargs() -> dict[str, LeaseFence]:
