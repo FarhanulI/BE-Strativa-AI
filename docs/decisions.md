@@ -113,6 +113,30 @@ SDD-D-1 to SDD-D-4 were made by the owner on **2026-11-19** and are recorded as 
   - Plan approval is always required. A task that touches several categories takes the strictest tier; the owner may raise it.
   - The wording is in [sdd.md](sdd.md) sections 9 to 13 and rules 18 to 22 of [.github/copilot-instructions.md](../.github/copilot-instructions.md) (task [T-012](tasks/T-012-sdd-process-amendment.md)).
 
+### SDD-D-9: Lease context variable and fencing carrier (T-029)
+
+- **Date:** 2026-12-05
+- **Status:** Proposed (not approved by the owner)
+- **Decision:** The async worker's lease (owner, epoch) travels to the budget coordinator and the repositories through a `ContextVar` set only inside `AiOrchestrator.execute_request`. Every state change inside that execution opens with the fence statement. The synchronous `run` never sets it and keeps its statements unchanged.
+- **Rationale:** It keeps the public orchestrator, the budget coordinator and the sync path signatures stable while giving each fenced statement the epoch it needs (INV-28).
+- **Consequences:** A function that runs inside an async execution can be fenced without a new argument; a function run outside it behaves as the sync path. Tests prove the sync path is unaffected. Risk: an implicit value is easier to misuse than an argument; the owner may prefer an explicit parameter.
+
+### SDD-D-10: Heartbeat as a sibling task (T-029)
+
+- **Date:** 2026-12-05
+- **Status:** Proposed (not approved by the owner)
+- **Decision:** `execute_request` runs the work and a heartbeat loop as two asyncio tasks. The loop wakes every `heartbeat_poll_seconds` of real time and sends a heartbeat when 60 s of injected `Clock` time have passed. A heartbeat that matches 0 rows marks the lease lost and cancels the work task, which cancels the provider call.
+- **Rationale:** A 120 s or longer provider call must keep its lease alive without blocking, and a lost lease must stop paid work (spec 8.1). The real-time poll with a clock-time test keeps time-dependent tests deterministic with `FakeClock` (INV-22).
+- **Consequences:** Two tasks per execution; a fenced worker leaves its own `reserved` record to the reaper. The poll interval is a constructor argument, not a new environment variable.
+
+### SDD-D-11: Fault recovery policy for the async path (T-029, see P-001)
+
+- **Date:** 2026-12-05
+- **Status:** Proposed (not approved by the owner)
+- **Decision:** Recommended policy in [P-001](proposals/P-001-ai-platform-fault-recovery.md): case A (before any reservation) releases the lease and lets the queue retry; case B (confirmed provider failure) is terminal; case C (outcome unknown after a reservation) is never retried automatically and keeps the current behavior. The hard-crash risk in spec 8.2 is documented and left as specified until the owner decides.
+- **Rationale:** A retry before any paid call is safe and is what spec 8.1 says; a retry after an uncertain call can charge twice.
+- **Consequences:** Needs the owner's decision on P-001 before any spec text changes. Until then only case A, which needs no spec change, is implemented.
+
 ## 3. Index of existing AI Platform decisions (D-1 to D-35)
 
 Source: [AI Platform spec, section 20.1](specs/ai-platform/spec.md). The spec states that D-1 came from the review, D-2 to D-13 were first-draft Open Questions, revision 2 changed D-2, D-4, D-5, D-9 and D-11 and added D-14 and D-15, revision 3 changed D-4 and added D-16 to D-19, revision 4 changed D-4 and D-16 and added D-21 to D-23, revision 5 added D-24 to D-29, revision 6 added D-30 and D-31, and revision 7 added D-33 to D-35. D-20 is marked "new" with no revision stated in the spec's summary.

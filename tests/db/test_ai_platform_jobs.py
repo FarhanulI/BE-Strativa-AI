@@ -191,6 +191,42 @@ async def test_the_job_metadata_continues_the_originating_request(env: AiDbEnv) 
     assert job.metadata == {"request_id": "req-origin", "traceparent": "tp-1"}
 
 
+async def test_an_event_of_another_type_enqueues_nothing(env: AiDbEnv) -> None:
+    """AC-39: the consumer reacts only to ``ai.request_queued`` (spec 7); a different event type
+    delivered to the same group is ignored, never turned into a job."""
+    workspace_id = await env.new_workspace()
+    orchestrator, _ = build_orchestrator(env, env.clock())
+    request_id = await _submit(env, orchestrator, workspace_id)
+    event = (await _queued_envelope(env, request_id)).model_copy(
+        update={"event_type": "ai.request_completed"}
+    )
+    queue = RecordingQueue()
+
+    await _deliver(env, event, queue)
+
+    assert queue.jobs == []
+
+
+async def test_register_event_handlers_maps_the_queued_event_to_its_handler(env: AiDbEnv) -> None:
+    """AC-39 (decision D-H): ``register_event_handlers`` returns a mapping keyed by event type with
+    exactly one entry, and that handler enqueues one job."""
+    import app.ai_platform as ai_platform
+
+    workspace_id = await env.new_workspace()
+    orchestrator, _ = build_orchestrator(env, env.clock())
+    request_id = await _submit(env, orchestrator, workspace_id)
+    event = await _queued_envelope(env, request_id)
+    queue = RecordingQueue()
+
+    handlers = ai_platform.register_event_handlers(queue)
+
+    assert set(handlers) == {"ai.request_queued"}
+    async with env.sessions() as session, session.begin():
+        await handlers["ai.request_queued"](session, event)
+    (job,) = queue.jobs
+    assert job.payload == {"request_id": str(request_id)}
+
+
 # ---- the handler (AC-41, AC-44) -----------------------------------------------------------------
 
 

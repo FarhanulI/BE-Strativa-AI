@@ -1,7 +1,7 @@
 # T-029: AI Platform async path: submit, event consumer, `execute_request`, lease and fencing (T-008-C)
 
 - **Module and phase:** ai_platform, Phase 2 (sub-task T-008-C of [T-008](T-008-ai-platform-remaining-verification.md))
-- **State:** In Progress (prepared 2026-11-28; made `Ready` by the owner 2026-12-01; plan approved as written with the proposed defaults for D-A to D-C; checkpoint 1 started 2026-12-01)
+- **State:** In Progress, follow-up checkpoint F1 (see "Follow-up plan after the independent reviews"). Prepared 2026-11-28; made `Ready` by the owner 2026-12-01; plan approved as written with the proposed defaults for D-A to D-C; checkpoint 1 started 2026-12-01)
 - **Requirement IDs:**
   - Invariants: INV-16 (an async request executes to a terminal state at most once), INV-28 (lease fencing). Also relied on and not weakened: INV-14, INV-18 to INV-20 (no content in logs, events, audit rows or job payloads), INV-32 (lock order).
   - Acceptance criteria: AC-39 (`submit` and the event consumer), AC-40 (advisory budget pre-check), AC-41 (job handling and redelivery), AC-42 (lease and heartbeat), AC-43 (fencing), AC-44 (missing credentials), AC-58 (lock order, full, with fenced settlements). AC-45 and AC-42 reaper clauses: see decision D-A.
@@ -66,7 +66,7 @@ Each test names its requirement ID in its docstring.
 6. `git diff --stat` recorded; the audit reports no FAIL.
 
 ## Evidence
-None recorded.
+[2026-12-04 local-postgres](../reports/2026-12-04-T-029-ai-platform-async-path.md): DB-free gate `scripts/check.py` exit 0, 1875 passed; `scripts/run_db_suite.sh all` exit 0, 363 passed, 0 failed (local Postgres, Redis up); `ruff` and `mypy` clean (42 files). Traceability: INV-16, INV-28, AC-39 to AC-44 moved from `Specified` to `Implemented`; AC-45 (reaper clause), AC-58 and INV-32 extended. Nothing is `Verified`: the independent audit has not run.
 
 ## Review and approval
 Made `Ready` by the owner on 2026-12-01 ("T-029 is Ready"). The owner gave no separate answer to D-A to D-C, so the proposed defaults apply: D-A (a) the reaper handler (not the cron CLI) is in scope; D-B start now; D-C one task, five checkpoints. The owner can overrule any of these at a checkpoint. Result review is required before the next task starts (strict tier); `ai-reviewer`, `architect-reviewer` and a fresh-context `spec-auditor` run first.
@@ -124,7 +124,7 @@ Made `Ready` by the owner on 2026-12-01 ("T-029 is Ready"). The owner gave no se
 - **Not changed:** `app/ai_platform/__init__.py` (two existing tests pin the package's exports, so the new modules are used as `app.ai_platform.jobs` and `app.ai_platform.reaper`). No migration, setting or dependency.
 - **Checks (local, 2026-12-04):** `ruff check app tests` clean; `mypy` clean (42 files); `ruff format --check` clean on the edited files (`budget_coordinator.py` has an old formatting difference, left as is); `scripts/check.py` exit 0, 1875 passed, 363 deselected.
 - **DB suite after the code (2026-12-04):** `bash scripts/run_db_suite.sh all`, local Postgres, `APP_ENV=test`: exit 0, **363 passed, 0 failed**, 1875 deselected, 100.20 s, `cleanup done`. All 24 checkpoint 3 tests that were red now pass; no earlier test regressed.
-- **Still open:** the Redis integration tests (Docker was stopped earlier; not run here). The known gaps from checkpoint 2 that remain: a `validate_run` or payload fault at execution ends `execution_abandoned` and re-raises. Checkpoint 4 (traceability, evidence record) and checkpoint 5 (reviews, audit) are next.
+- **Redis integration tests:** they ran later and passed in the `scripts/check.py` gate (see the evidence record, row 1); they do not cover the T-029 handlers (see the Not run list there). The earlier note "not run here" is superseded. The known gaps from checkpoint 2 that remain: a `validate_run` or payload fault at execution ends `execution_abandoned` and re-raises. Checkpoint 4 (traceability, evidence record) and checkpoint 5 (reviews, audit) are next.
 
 ## Decisions for the owner (raised at preparation)
 - **D-A. Reaper scope.** AC-42 ("the reaper handler, invoked directly"), AC-43's last bullet (reaping a fenced worker's `reserved` record after 360 s) and the AC-45 sync-reaping clause all need `reap_stale_requests`, which the umbrella assigns to T-008-D. Options: (a) include only the reaper handler (spec 8.2), not the cron CLI, in this task so AC-42 to AC-45 can be fully verified, and leave T-008-D with reconcile, purge and cron; (b) keep the reaper in T-008-D and verify only the claim, heartbeat and fencing parts here, leaving those AC clauses `Implemented` until T-008-D. Default proposed: (a), because three acceptance criteria are otherwise left partial; the umbrella split row for T-008-D would then be adjusted by the owner.
@@ -132,3 +132,42 @@ Made `Ready` by the owner on 2026-12-01 ("T-029 is Ready"). The owner gave no se
 - **D-C. Size and split.** This task is large. Proposed checkpoints: 1 failing tests for `submit` and the consumer (AC-39, AC-40); 2 claim, heartbeat and fencing (AC-41 to AC-43, AC-44); 3 concurrency and lock order (AC-58) and the privacy test; 4 database suite and traceability; 5 independent reviews and audit. The owner may instead split it into two tasks (submit and consumer; execution and fencing). Default proposed: one task with these checkpoints.
 - **D-E. `submit` interface and event shape (raised at checkpoint 1).** Pinned by the tests: the signature above, `queued_at` set on the row, the event payload keys `task`, `output_schema_name`, `output_schema_version` (the existing `AiRequestQueued` class), the idempotency scope being the key within the workspace, and an `AiCallContext.for_worker` context being enough to submit. Default proposed: this shape.
 - **D-F. Claim, heartbeat, handler interface and attempt numbering (raised at checkpoint 2).** Pinned by the tests: the three signatures in the checkpoint 2 record; `execute_request` returns normally for a no-op, a fenced worker, a missing key, a budget refusal and an invalid output (it raises only on infrastructure failures, so the queue never retries a provider failure); a fenced worker leaves its `reserved` usage record for the reaper and the new claim's attempts continue after it (attempt 2). Default proposed: this shape.
+
+### Checkpoint 4 record (2026-12-04)
+- Evidence record written: `docs/reports/2026-12-04-T-029-ai-platform-async-path.md` (commands, exit codes, counts, environment, requirements table, `NOT RUN` list).
+- Traceability updated to `Implemented` only, each row with the mapped tests and a link to the record; the summary counts moved (Implemented 139 to 147, Specified 20 to 12).
+- `git diff --stat 371e299~1 HEAD -- app`: 5 files changed, 1333 insertions, 11 deletions. No migration, setting, dependency, adapter, estimator, Router or breaker change.
+- **Remaining:** checkpoint 5 (`ai-reviewer`, `architect-reviewer`, fresh-context `spec-auditor`), then the owner's result review.
+
+## Follow-up plan after the independent reviews (2026-12-05)
+
+The three reviewers (`ai-reviewer`, `architect-reviewer`, `spec-auditor`) reported on 2026-12-04: no FAIL, three criteria PARTIAL, two blockers (the consumer is not wired, `get_status` and `get_output` are missing) and several code and test gaps. Nothing is `Verified`. The owner decided on 2026-12-05 (recorded as supplied):
+
+- **Scope (a), minimal wiring.** A public `register_event_handlers(...)` in `app/ai_platform/__init__.py`, an event-type guard, `ai_platform.request_queued` as the `EventWorker` group (and so the `handle_once` name), and an integration test with the real `EventWorker`, Redis and local Postgres. `jobs_workers` is not changed. `build_ai_platform`, a worker entry point and a full composition root are a separate later task and are NOT in this task.
+- **Case A (before any reservation or provider call).** Implement in checkpoint 3: a fenced release of the lease (epoch and owner conditions) returns the request to `queued` and the original exception is re-raised so the queue's retry applies (spec 8.1). A stale worker must not release a newer claim.
+- **Case B (confirmed provider failure).** Unchanged: terminal, no automatic retry.
+- **Case C (outcome unknown after a reservation).** Behavior unchanged for now. A separate change proposal ([../proposals/P-001-ai-platform-fault-recovery.md](../proposals/P-001-ai-platform-fault-recovery.md)) documents the conflict with spec 8.1 and the hard-crash risk in spec 8.2. It stays `Draft` until the owner reviews it. No approved spec is edited.
+- **Proposed decisions (not approved):** SDD-D-9, SDD-D-10 and SDD-D-11 in [decisions.md](../decisions.md), and D-H below.
+- **Review gates:** stop for the owner after checkpoint 1 and after checkpoint 2 (`get_status`, `get_output`). Before checkpoint 3 the agent presents the detailed fault-policy, lease-fencing and cost-accounting design and waits for explicit approval. Checkpoints 3 to 5 start only after the relevant approval.
+
+Revised order (the original checkpoints 1 to 5 above are done as recorded):
+
+| Follow-up checkpoint | Content | Stop |
+| --- | --- | --- |
+| F1 | This plan; consumer event-type guard; `register_event_handlers`; real `EventWorker` test; the proposal and the Proposed decisions | owner review |
+| F2 | `get_status`, `get_output` with workspace scoping and tests | owner review |
+| F3 | Design note first (approval); then case A release, request totals including still-`reserved` records (settled, reserved and abandoned stay separate), fenced abandon of the worker's own record, fixed-text errors for the payload and integrity exceptions | owner review |
+| F4 | Missing regression tests for each reviewer gap; documentation corrections | owner review |
+| F5 | Full DB suite, fresh read-only audit, evidence record update | owner result review |
+
+- **D-H. `register_event_handlers` signature (raised at F1, Proposed).** Spec 5.6 shows `register_event_handlers(ai: AiPlatform) -> Mapping[str, EventHandler]`. `AiPlatform` and `build_ai_platform` do not exist yet and are deferred by the owner. Proposed for now: `register_event_handlers(queue: JobEnqueuer) -> Mapping[str, EventHandler]`, the mapping keyed by event type (`ai.request_queued`), so the return type matches the spec. When `build_ai_platform` is added, the argument becomes the platform object through a change recorded then. Owner approval needed. Related: the deduplication name equals the `EventWorker` group; the caller must build the worker with `group=REQUEST_QUEUED_CONSUMER`.
+- The two tests that pin the package's export list (`test_package_root_exports`, `test_new_names_are_exported_and_the_old_ones_are_unchanged`) gain the name `register_event_handlers`, which spec 5.6 already lists. No other expectation in them changes.
+
+### Follow-up checkpoint F1 record (2026-12-05)
+- **Docs first:** this plan; [P-001](../proposals/P-001-ai-platform-fault-recovery.md) (`Draft`, unapproved); SDD-D-9, SDD-D-10, SDD-D-11 (`Proposed`) in [decisions.md](../decisions.md); D-H above (`Proposed`). The stale Redis line in the checkpoint 3 code record is corrected.
+- **Tests first:** `tests/db/test_ai_platform_jobs.py` gained `test_an_event_of_another_type_enqueues_nothing` and `test_register_event_handlers_maps_the_queued_event_to_its_handler`. New `tests/db/test_ai_platform_event_worker_redis.py::test_the_real_event_worker_enqueues_one_job_and_ignores_a_redelivery` (real `OutboxRelay`, `EventWorker` with `group="ai_platform.request_queued"`, `JobQueue`, local Redis and Postgres; one job, a redelivery adds none, the `processed_events` row is named `ai_platform.request_queued`). Two export-pin tests gained `register_event_handlers`.
+- **Red state, `bash scripts/run_db_suite.sh all`, local Postgres and Redis, `APP_ENV=test`, 2026-12-05:** exit 1; 3 failed, 363 passed, 1875 deselected, 126.75 s; `cleanup done`. The 3 failures were the new tests, from the missing code (`register_event_handlers`, no event-type guard). A first version of the Redis test failed for a test defect (the relay used a real clock against the environment's far-future calendar, so it claimed 0 rows); fixed by giving the relay the environment's clock, then confirmed red for the right reason (single-file run, 1 failed).
+- **Code:** `app/ai_platform/jobs.py`: `REQUEST_QUEUED_EVENT`, the event-type guard in `request_queued_handler` (another event type is ignored and acknowledged), `register_event_handlers(queue)` returning `{"ai.request_queued": handler}`; `app/ai_platform/__init__.py` exports `register_event_handlers`. No change to `jobs_workers`, no migration, setting or dependency, no `build_ai_platform`.
+- **Checks (2026-12-05):** `ruff check app tests` clean; `mypy` clean (42 files); `python scripts/check.py` exit 0, 1875 passed, 366 deselected (the two export tests pass); `bash scripts/run_db_suite.sh all` exit 0, **366 passed, 0 failed**, 1875 deselected, 173.96 s, `cleanup done`.
+- **Not run / still open:** the independent audit of this checkpoint (NOT RUN); a worker process that starts this consumer does not exist (deferred by the owner); the deployed `EventWorker` must be built with `group=REQUEST_QUEUED_CONSUMER` (documented in `jobs.py`, not enforced by code).
+- **Stop:** owner review of F1 before F2 (`get_status`, `get_output`).

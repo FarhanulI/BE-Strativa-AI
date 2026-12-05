@@ -17,7 +17,7 @@ prompt, a completion, a key or any other content.
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Protocol
 from uuid import UUID
 
@@ -30,9 +30,17 @@ from app.jobs_workers import JobEnvelope, JobRegistry
 EXECUTE_REQUEST_JOB = "ai_platform.execute_request"
 REAP_STALE_REQUESTS_JOB = "ai_platform.reap_stale_requests"
 REQUEST_QUEUED_CONSUMER = "ai_platform.request_queued"
+# The one event type this module consumes (spec 7). The consumer name above is also the name the
+# deployment must give the event worker's group: ``EventWorker`` passes its group to ``handle_once``
+# as the deduplication name, so ``EventWorker(..., group=REQUEST_QUEUED_CONSUMER)`` is what makes
+# the deduplication row carry the name the spec fixes.
+REQUEST_QUEUED_EVENT = "ai.request_queued"
 
 # The only event metadata copied onto a job, so logs of the worker continue the original request.
 _CORRELATION_KEYS = ("request_id", "traceparent")
+
+# The shape ``handle_once`` and ``EventWorker`` expect from a handler.
+EventHandler = Callable[[AsyncSession, EventEnvelope], Awaitable[None]]
 
 
 # The three protocols below are the narrow shapes this module needs. Using them instead of the
@@ -85,10 +93,27 @@ def request_queued_handler(
 
     async def handle(session: AsyncSession, event: EventEnvelope) -> None:
         # ``session`` belongs to ``handle_once``; this handler only enqueues, so it does not use it.
+        if event.event_type != REQUEST_QUEUED_EVENT:
+            # Not ours (spec 7: this module consumes only its own ``ai.request_queued``). An
+            # event of another type reaching this group is ignored, never turned into a job. The
+            # delivery is still acknowledged, because nothing here can make it succeed later.
+            return
         metadata = {key: event.metadata[key] for key in _CORRELATION_KEYS if key in event.metadata}
         await queue.enqueue(execute_job(event.aggregate_id, metadata))
 
     return handle
+
+
+def register_event_handlers(queue: JobEnqueuer) -> Mapping[str, EventHandler]:
+    """The event handlers of this module, keyed by event type (spec 5.6, decision D-H).
+
+    Today only ``ai.request_queued``. The caller runs an ``EventWorker`` built with
+    ``group=REQUEST_QUEUED_CONSUMER`` and passes it ``handlers[REQUEST_QUEUED_EVENT]``, so the
+    deduplication row is named as the spec requires. The spec's signature takes the platform
+    object; it does not exist yet (``build_ai_platform`` is a later task), so the job queue is
+    passed directly for now.
+    """
+    return {REQUEST_QUEUED_EVENT: request_queued_handler(queue)}
 
 
 def register_ai_jobs(

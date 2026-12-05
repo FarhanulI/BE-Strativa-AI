@@ -453,6 +453,7 @@ def test_package_root_exports() -> None:
             "AiBudgetService", "AiUsageService",
             "FakeAiProvider", "ScriptedResponse", "AiOrchestrator",
             "AiTaskResult", "AiRequestStatus",
+            "register_event_handlers",
         ]
     )  # fmt: skip
     assert not hasattr(ai_platform, "AiRequest")

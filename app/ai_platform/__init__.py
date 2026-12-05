@@ -30,6 +30,7 @@ from app.ai_platform.errors import (
     AiTaskNotReady,
 )
 from app.ai_platform.fake_provider import FakeAiProvider, ScriptedResponse
+from app.ai_platform.jobs import register_event_handlers
 from app.ai_platform.orchestrator import AiOrchestrator
 from app.ai_platform.requests import (
     AiContextBlock,
@@ -89,4 +90,5 @@ __all__ = [
     "TaskScope",
     "TextPart",
     "VideoPart",
+    "register_event_handlers",
 ]
