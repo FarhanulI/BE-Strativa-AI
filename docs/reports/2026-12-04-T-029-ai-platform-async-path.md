@@ -81,6 +81,20 @@ Requirement: AC-39 (consumer clause) now also has `test_ai_platform_event_worker
 
 Not run in F1: an independent audit of F1; any worker process or composition root (does not exist); `get_status`, `get_output` and the code fixes (follow-ups F2 and F3). These stay on the Not run list above.
 
+## Follow-up F2 addendum (2026-12-07)
+
+F2 adds `get_status` and `get_output` (spec 5.2, section 15). Same environment as F1 (local Windows, local Postgres container and `redis-dev`, `APP_ENV=test`, fake provider; Neon, real provider and real key not used).
+
+| # | Exact command | Exit code | Passed | Failed / errors | Notes |
+| --- | --- | --- | --- | --- | --- |
+| F2-1 | `bash scripts/run_db_suite.sh all` (red state, tests before the code) | NOT RUN | n/a | n/a | Docker was stopped (exit 3 on the first attempt); the agent does not start Docker |
+| F2-2 | `bash scripts/run_db_suite.sh all` (code in place, `redis-dev` stopped) | 1 | 375 | 4 errors | the 4 are `RedisTestTargetError`, Redis unreachable; the 13 new tests passed |
+| F2-3 | `bash scripts/run_db_suite.sh all` (after `docker start redis-dev`) | 0 | 379 | 0 | 1875 deselected; `cleanup done` |
+| F2-4 | `python scripts/check.py` | 0 | 1875 | 0 | 379 deselected |
+| F2-5 | `ruff check app tests`, then `mypy` | 0 and 0 | n/a | n/a | clean, 42 source files |
+
+New tests: `tests/db/test_orchestrator_read.py`, 13 test functions (14 runs). Status stays `Implemented`; no independent audit has run.
+
 ## Review
 
 | Step | State |
