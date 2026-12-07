@@ -41,7 +41,11 @@ Recommendation: (b), because a double charge is a worse failure than a failed re
 - The reaper: behavior unchanged (spec 8.2 as written).
 - No spec text is changed until the owner approves this proposal.
 
-## 6. Approval
+## 6. Owner input so far (2026-12-07)
+
+The owner accepted task decision D-I in [T-029](../tasks/T-029-ai-platform-async-path.md): in case C the handler records the terminal `failed` / `execution_abandoned` state and publishes `ai.request_failed` in one transaction, leaves the reserved record to the reaper, returns normally and never retries; it raises only when that terminal state or event cannot be persisted. This answers the open question in section 3, point 1 (return normally). It is a decision for the T-029 implementation, not an approval of this proposal: the spec text in sections 3 and 4 (the 8.1 wording and the 8.2 hard-crash risk) is still unapproved and this document stays `Draft`.
+
+## 7. Approval
 
 | Step | State |
 | --- | --- |

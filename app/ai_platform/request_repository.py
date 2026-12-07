@@ -351,6 +351,87 @@ async def find_async_request(
     )
 
 
+# The two single-request reads behind ``get_status`` and ``get_output`` (spec 5.2). They look the
+# request up by id only and return its ``workspace_id``; the CALLER compares it with the context's
+# workspace and answers ``NotFound`` on a mismatch, so no workspace value from a client is trusted
+# here. The status read never selects the content columns.
+_SELECT_STATUS = """
+SELECT r.id, r.workspace_id, r.task, r.status, r.error_code,
+       r.input_units, r.output_units, r.cost_micro_usd,
+       (SELECT count(*) FROM ai_usage_records u WHERE u.request_id = r.id) AS call_count
+FROM ai_requests r
+WHERE r.id = :request_id
+"""
+
+_SELECT_OUTPUT = """
+SELECT r.workspace_id, r.status, r.output_schema_name, r.output_schema_version,
+       r.output_payload
+FROM ai_requests r
+WHERE r.id = :request_id
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class RequestStatusView:
+    """Metadata of one request for ``get_status``, with its owning workspace. Never content."""
+
+    id: UUID
+    workspace_id: UUID | None
+    task: str
+    status: str
+    error_code: str | None
+    input_units: int
+    output_units: int
+    cost_micro_usd: int
+    call_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class RequestOutputView:
+    """What ``get_output`` needs: the owner, the status and the stored output (``None`` when it
+    was purged or never stored, as for a sync request)."""
+
+    workspace_id: UUID | None
+    status: str
+    output_schema_name: str
+    output_schema_version: int
+    output_payload: Any | None
+
+
+async def find_request_status(session: AsyncSession, request_id: UUID) -> RequestStatusView | None:
+    """The request with this id (any workspace), or None. The caller applies the workspace rule."""
+    _uuid("request_id", request_id)
+    row = (await session.execute(text(_SELECT_STATUS), {"request_id": request_id})).first()
+    if row is None:
+        return None
+    return RequestStatusView(
+        id=row.id,
+        workspace_id=row.workspace_id,
+        task=row.task,
+        status=row.status,
+        error_code=row.error_code,
+        input_units=row.input_units,
+        output_units=row.output_units,
+        cost_micro_usd=row.cost_micro_usd,
+        call_count=int(row.call_count),
+    )
+
+
+async def find_request_output(session: AsyncSession, request_id: UUID) -> RequestOutputView | None:
+    """The stored output with its owner, or None. The caller applies the workspace rule."""
+    _uuid("request_id", request_id)
+    row = (await session.execute(text(_SELECT_OUTPUT), {"request_id": request_id})).first()
+    if row is None:
+        return None
+    return RequestOutputView(
+        workspace_id=row.workspace_id,
+        status=row.status,
+        output_schema_name=row.output_schema_name,
+        output_schema_version=row.output_schema_version,
+        output_payload=row.output_payload,
+    )
+
+
 async def insert_async_request(
     session: AsyncSession,
     *,

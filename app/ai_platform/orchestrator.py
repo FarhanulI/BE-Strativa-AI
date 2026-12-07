@@ -45,7 +45,7 @@ from typing import Literal, NoReturn
 from uuid import UUID
 
 import structlog
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -119,7 +119,7 @@ from app.ai_platform.validation import (
     response_schema_for,
     validate_output,
 )
-from app.core import Clock, Conflict, ValidationFailed
+from app.core import Clock, Conflict, NotFound, ValidationFailed
 from app.events_outbox import publish
 
 # D-7: the fixed detail for a user-path `run` of a task that is not interactive.
@@ -141,6 +141,10 @@ _LEASE_LOST: ContextVar[asyncio.Event | None] = ContextVar("ai_lease_lost", defa
 
 # Errors that ``_run_routed`` raises only after it ended the request itself (a refusal or a terminal
 # failure); ``execute_request`` returns normally on them (spec 8.1, no queue retry).
+# The one text of every "no such request" answer of ``get_status`` and ``get_output`` (spec 5.2):
+# fixed, with no id, so a foreign request and an unknown id cannot be told apart.
+_REQUEST_NOT_FOUND = "The AI request was not found"
+
 _ENDED_BY_RUN = (
     AiBudgetExceeded,
     AiContentRefused,
@@ -796,6 +800,56 @@ class AiOrchestrator:
             error_code=None,
             usage=AiUsageSummary(input_units=0, output_units=0, cost_micro_usd=0, call_count=0),
         )
+
+    async def get_status(self, ctx: AiCallContext, request_id: UUID) -> AiRequestStatus:
+        """The status and usage of one request, never its output (spec 5.2, section 15).
+
+        The request is looked up by id and its ``workspace_id`` is compared with the context's. A
+        request of another workspace and an unknown id raise the same ``NotFound`` with the same
+        fixed text, so the call never reveals that a request exists. Works for sync and async rows
+        and after the content was purged.
+        """
+        async with self._sessions() as session, session.begin():
+            view = await request_repo.find_request_status(session, request_id)
+        if view is None or view.workspace_id != ctx.workspace_id:
+            raise NotFound(_REQUEST_NOT_FOUND)
+        return AiRequestStatus(
+            request_id=view.id,
+            task=AiTaskName(view.task),
+            status=view.status,  # the column is checked to the same four values
+            error_code=view.error_code,
+            usage=AiUsageSummary(
+                input_units=view.input_units,
+                output_units=view.output_units,
+                cost_micro_usd=view.cost_micro_usd,
+                call_count=view.call_count,
+            ),
+        )
+
+    async def get_output(self, ctx: AiCallContext, request_id: UUID) -> BaseModel:
+        """The validated output of a ``succeeded`` request (spec 5.2, section 15).
+
+        Order matters. The workspace check comes first, so a foreign request answers ``NotFound``
+        whatever its status (a ``Conflict`` would reveal that it exists). Then ``Conflict`` unless
+        the request ``succeeded``. Then ``NotFound`` when no content is stored: purged (spec 8.3)
+        or never stored, as for a sync request whose result went to its caller. A stored value that
+        no longer fits its schema raises the fixed ``AiOutputInvalid`` text; the stored value is
+        never echoed.
+        """
+        async with self._sessions() as session, session.begin():
+            view = await request_repo.find_request_output(session, request_id)
+        if view is None or view.workspace_id != ctx.workspace_id:
+            raise NotFound(_REQUEST_NOT_FOUND)
+        if view.status != "succeeded":
+            raise Conflict("The AI request has not succeeded")
+        if view.output_payload is None:
+            raise NotFound(_REQUEST_NOT_FOUND)
+        schema = self._schemas.get(view.output_schema_name, view.output_schema_version)
+        try:
+            return schema.model_validate(view.output_payload)
+        except ValidationError:
+            # ``from None``: pydantic's error text and cause carry the offending value.
+            raise AiOutputInvalid() from None
 
     async def execute_request(self, request_id: UUID, *, worker_id: str) -> None:
         """Run one queued async request to a terminal state (spec 8.1, INV-16, INV-28).

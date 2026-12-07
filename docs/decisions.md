@@ -135,6 +135,7 @@ SDD-D-1 to SDD-D-4 were made by the owner on **2026-11-19** and are recorded as 
 - **Status:** Proposed (not approved by the owner)
 - **Decision:** Recommended policy in [P-001](proposals/P-001-ai-platform-fault-recovery.md): case A (before any reservation) releases the lease and lets the queue retry; case B (confirmed provider failure) is terminal; case C (outcome unknown after a reservation) is never retried automatically and keeps the current behavior. The hard-crash risk in spec 8.2 is documented and left as specified until the owner decides.
 - **Rationale:** A retry before any paid call is safe and is what spec 8.1 says; a retry after an uncertain call can charge twice.
+- **Related owner decision (2026-12-07):** task decision D-I in [T-029](tasks/T-029-ai-platform-async-path.md) (case C: terminal `execution_abandoned` plus `ai.request_failed` in one transaction, return normally, no automatic retry, raise only if that outcome cannot be persisted) was accepted for the implementation. This entry stays Proposed: the spec change in P-001 is not approved.
 - **Consequences:** Needs the owner's decision on P-001 before any spec text changes. Until then only case A, which needs no spec change, is implemented.
 
 ## 3. Index of existing AI Platform decisions (D-1 to D-35)
